@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">CallPierce</string>
+    <string name="notification_listener_label">CallPierce Emergency Call Detector</string>
+</resources>
