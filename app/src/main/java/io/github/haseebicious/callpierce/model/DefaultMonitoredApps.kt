@@ -55,7 +55,7 @@ object DefaultMonitoredApps {
             source = CallSource.SIGNAL,
             enabled = true,
         ),
-        // System Dialers (backup for cellular if READ_CALL_LOG is denied; strict CATEGORY_CALL)
+        // System Dialers (backup for cellular if READ_CALL_LOG is denied or OEM strips EXTRA_INCOMING_NUMBER)
         MonitoredApp(
             packageName = "com.google.android.dialer",
             displayName = "Google Phone (Dialer)",
@@ -66,6 +66,27 @@ object DefaultMonitoredApps {
         MonitoredApp(
             packageName = "com.android.incallui",
             displayName = "System InCall UI",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.android.phone",
+            displayName = "Android Phone Service",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.android.server.telecom",
+            displayName = "Android Telecom",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.android.server.telecomui",
+            displayName = "Telecom Call UI",
             source = CallSource.CELLULAR,
             enabled = true,
             isDialerBackup = true,
@@ -85,8 +106,43 @@ object DefaultMonitoredApps {
             isDialerBackup = true,
         ),
         MonitoredApp(
+            packageName = "com.samsung.android.dialer",
+            displayName = "Samsung Phone (Dialer)",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.xiaomi.phone",
+            displayName = "Xiaomi / HyperOS Phone",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
             packageName = "com.miui.securitycenter",
             displayName = "Xiaomi / HyperOS Call Guard",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.oplus.dialer",
+            displayName = "OnePlus / OPPO Dialer",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.oneplus.dialer",
+            displayName = "OnePlus Phone",
+            source = CallSource.CELLULAR,
+            enabled = true,
+            isDialerBackup = true,
+        ),
+        MonitoredApp(
+            packageName = "com.coloros.incallui",
+            displayName = "ColorOS / OxygenOS Call UI",
             source = CallSource.CELLULAR,
             enabled = true,
             isDialerBackup = true,

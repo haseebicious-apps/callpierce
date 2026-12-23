@@ -228,7 +228,14 @@ class CallPierceRepository(private val context: Context) {
         if (parsed.monitoredApps.isEmpty()) {
             return parsed.copy(monitoredApps = DefaultMonitoredApps.defaults())
         }
-        return parsed
+        // Automatically merge newly added default VoIP/dialer packages across app upgrades
+        val existingPkgs = parsed.monitoredApps.map { it.packageName }.toSet()
+        val missingDefaults = DefaultMonitoredApps.defaults().filterNot { it.packageName in existingPkgs }
+        return if (missingDefaults.isEmpty()) {
+            parsed
+        } else {
+            parsed.copy(monitoredApps = parsed.monitoredApps + missingDefaults)
+        }
     }
 
     private fun decodeSchedule(raw: String?): ScheduleConfig {

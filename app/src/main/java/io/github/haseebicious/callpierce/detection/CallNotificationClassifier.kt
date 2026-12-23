@@ -117,11 +117,11 @@ object CallNotificationClassifier {
         val isCategoryCall = snapshot.category == CallNotificationSnapshot.CATEGORY_CALL
         val isCallStyle = snapshot.template?.endsWith("CallStyle") == true
 
-        // System dialer backup packages MUST explicitly declare CATEGORY_CALL
-        if (isDialerBackupPackage && !isCategoryCall) {
+        // System dialer backup packages MUST explicitly declare CATEGORY_CALL or CallStyle
+        if (isDialerBackupPackage && !isCategoryCall && !isCallStyle) {
             return ClassificationDecision(
                 CallClassification.NOT_A_CALL,
-                "Dialer backup notification without CATEGORY_CALL"
+                "Dialer backup notification without CATEGORY_CALL or CallStyle"
             )
         }
 

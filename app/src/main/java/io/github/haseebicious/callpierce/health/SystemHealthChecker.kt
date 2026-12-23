@@ -27,6 +27,7 @@ data class HealthCheckItem(
     val subtitle: String,
     val severity: CheckSeverity,
     val actionLabel: String?,
+    val secondaryActionLabel: String? = null,
 )
 
 data class OemGuidance(
@@ -101,9 +102,10 @@ object SystemHealthChecker {
             listenerEnabled -> HealthCheckItem(
                 id = "notification_access",
                 title = "Notification Access (Rebinding)",
-                subtitle = "Enabled in Settings, waiting for Android to rebind the listener. Toggle off/on if stuck.",
+                subtitle = "Enabled in Settings, waiting for Android to rebind the listener. Tap Force Rebind or toggle off/on in Settings.",
                 severity = CheckSeverity.WARNING,
-                actionLabel = "Open Settings",
+                actionLabel = "Force Rebind",
+                secondaryActionLabel = "Open Settings",
             )
             else -> HealthCheckItem(
                 id = "notification_access",

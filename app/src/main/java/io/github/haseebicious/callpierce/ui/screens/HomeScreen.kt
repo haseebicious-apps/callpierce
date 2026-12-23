@@ -292,8 +292,12 @@ fun HomeScreen(
                 onAction = {
                     when (item.id) {
                         "notification_access" -> {
-                            runCatching {
-                                context.startActivity(SystemHealthChecker.notificationListenerSettingsIntent())
+                            if (item.actionLabel == "Force Rebind") {
+                                viewModel.forceRebindNotificationListener()
+                            } else {
+                                runCatching {
+                                    context.startActivity(SystemHealthChecker.notificationListenerSettingsIntent())
+                                }
                             }
                         }
                         "dnd_alarm_bypass" -> {
@@ -332,6 +336,13 @@ fun HomeScreen(
                                     context.startActivity(SystemHealthChecker.fullScreenIntentSettings(context))
                                 }
                             }
+                        }
+                    }
+                },
+                onSecondaryAction = {
+                    if (item.id == "notification_access") {
+                        runCatching {
+                            context.startActivity(SystemHealthChecker.notificationListenerSettingsIntent())
                         }
                     }
                 },
@@ -429,6 +440,7 @@ fun HomeScreen(
 private fun HealthCheckCard(
     item: HealthCheckItem,
     onAction: () -> Unit,
+    onSecondaryAction: () -> Unit = {},
 ) {
     val (icon, tint) = when (item.severity) {
         CheckSeverity.OK -> Icons.Default.CheckCircle to StatusOkGreen
@@ -465,11 +477,21 @@ private fun HealthCheckCard(
                 )
                 if (item.actionLabel != null) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    FilledTonalButton(
-                        onClick = onAction,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Text(item.actionLabel, style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onAction,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(item.actionLabel, style = MaterialTheme.typography.labelLarge)
+                        }
+                        if (item.secondaryActionLabel != null) {
+                            OutlinedButton(
+                                onClick = onSecondaryAction,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text(item.secondaryActionLabel, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
                     }
                 }
             }

@@ -9,8 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -19,6 +21,7 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.haseebicious.callpierce.CallPierceApp
 import io.github.haseebicious.callpierce.R
@@ -29,6 +32,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
@@ -36,9 +42,9 @@ import kotlin.math.ceil
 /**
  * Break-Glass Alarm-Stream Siren Foreground Service.
  *
- * Uses [AudioAttributes.USAGE_ALARM] / [AudioManager.STREAM_ALARM] so incoming allowlisted calls
- * ring audibly through Silent Mode, Vibrate Mode, and standard Do Not Disturb without needing
- * root, Shizuku, or `setInterruptionFilter`.
+ * Uses [AudioAttributes.USAGE_ALARM] / [AudioManager.STREAM_ALARM] with transient alarm audio focus
+ * so incoming allowlisted calls ring audibly through Silent Mode, Vibrate Mode, and standard Do Not
+ * Disturb without needing root, Shizuku, or `setInterruptionFilter`.
  */
 class SirenForegroundService : Service() {
 
@@ -49,12 +55,15 @@ class SirenForegroundService : Service() {
     private lateinit var volumeRestoreStore: VolumeRestoreStore
 
     private var mediaPlayer: MediaPlayer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var failsafeJob: Job? = null
     private var rampJob: Job? = null
     private var modePollJob: Job? = null
+    private var selfTestDelayJob: Job? = null
     private var modeChangedListener: Any? = null
     private var isSirenPlaying = false
+    private var initialAudioMode: Int = AudioManager.MODE_NORMAL
 
     override fun onCreate() {
         super.onCreate()
@@ -68,6 +77,30 @@ class SirenForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_ARM_SELF_TEST -> {
+                val callKey = intent.getStringExtra(EXTRA_CALL_KEY).orEmpty()
+                val callerLabel = intent.getStringExtra(EXTRA_CALLER_LABEL) ?: "Self-Test Emergency Alert"
+                val sourceLabel = intent.getStringExtra(EXTRA_SOURCE_LABEL) ?: "CallPierce Self-Test"
+                val volumePercent = intent.getIntExtra(EXTRA_VOLUME_PERCENT, 85).coerceIn(30, 100)
+                val toneUri = intent.getStringExtra(EXTRA_TONE_URI)
+                val softRampUp = intent.getBooleanExtra(EXTRA_SOFT_RAMP_UP, false)
+                val vibrate = intent.getBooleanExtra(EXTRA_VIBRATE, true)
+                val failsafeSeconds = intent.getIntExtra(EXTRA_FAILSAFE_SECONDS, 30).coerceIn(10, 180)
+                val delaySeconds = intent.getIntExtra(EXTRA_SELF_TEST_DELAY_SECONDS, 5).coerceIn(1, 30)
+
+                armDelayedSelfTest(
+                    callKey = callKey,
+                    callerLabel = callerLabel,
+                    sourceLabel = sourceLabel,
+                    volumePercent = volumePercent,
+                    toneUri = toneUri,
+                    softRampUp = softRampUp,
+                    vibrate = vibrate,
+                    failsafeSeconds = failsafeSeconds,
+                    delaySeconds = delaySeconds,
+                )
+            }
+
             ACTION_START_SIREN -> {
                 val callKey = intent.getStringExtra(EXTRA_CALL_KEY).orEmpty()
                 val callerLabel = intent.getStringExtra(EXTRA_CALLER_LABEL) ?: "Emergency Contact"
@@ -104,6 +137,60 @@ class SirenForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun armDelayedSelfTest(
+        callKey: String,
+        callerLabel: String,
+        sourceLabel: String,
+        volumePercent: Int,
+        toneUri: String?,
+        softRampUp: Boolean,
+        vibrate: Boolean,
+        failsafeSeconds: Int,
+        delaySeconds: Int,
+    ) {
+        stopMediaAndJobsOnly()
+        acquireWakeLock(timeoutMs = (delaySeconds + failsafeSeconds + 10) * 1000L)
+
+        val armedNotification = buildArmedCountdownNotification(delaySeconds)
+        startForegroundCompat(armedNotification)
+
+        selfTestDelayJob = serviceScope.launch {
+            for (sec in delaySeconds downTo 1) {
+                _selfTestCountdown.value = sec
+                notificationManager.notify(NOTIFICATION_ID, buildArmedCountdownNotification(sec))
+                delay(1000L)
+            }
+            _selfTestCountdown.value = null
+            (applicationContext as? CallPierceApp)?.coordinator?.markSelfTestFiringFromService(
+                callKey = callKey,
+                failsafeSeconds = failsafeSeconds,
+            )
+            startSiren(
+                callKey = callKey,
+                callerLabel = callerLabel,
+                sourceLabel = sourceLabel,
+                volumePercent = volumePercent,
+                toneUri = toneUri,
+                softRampUp = softRampUp,
+                vibrate = vibrate,
+                failsafeSeconds = failsafeSeconds,
+                isSelfTest = true,
+            )
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     private fun startSiren(
         callKey: String,
         callerLabel: String,
@@ -118,12 +205,6 @@ class SirenForegroundService : Service() {
         // Stop any existing playback cleanly without losing pending original volume
         stopMediaAndJobsOnly()
 
-        // If device is ALREADY in an active call (e.g. answered before service launched), abort immediately
-        if (isAudioInCallMode()) {
-            stopSirenAndFinish("Audio already in active call mode")
-            return
-        }
-
         val notification = buildSirenNotification(
             callKey = callKey,
             callerLabel = callerLabel,
@@ -131,15 +212,17 @@ class SirenForegroundService : Service() {
             failsafeSeconds = failsafeSeconds,
             isSelfTest = isSelfTest,
         )
+        // Always enter foreground immediately so Android never throws RemoteServiceException
+        startForegroundCompat(notification)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        initialAudioMode = audioManager.mode
+
+        // Only abort immediately if a cellular call is ALREADY answered (MODE_IN_CALL).
+        // Do NOT abort on MODE_IN_COMMUNICATION at startup because VoIP apps (WhatsApp, Google Meet)
+        // and Bluetooth headsets frequently pre-warm MODE_IN_COMMUNICATION while the call is still ringing!
+        if (!isSelfTest && initialAudioMode == AudioManager.MODE_IN_CALL) {
+            stopSirenAndFinish("Cellular call already answered (MODE_IN_CALL)")
+            return
         }
 
         // Bounded partial wake lock so playback never stutters with screen locked
@@ -153,10 +236,21 @@ class SirenForegroundService : Service() {
         val targetVol = ceil(maxAlarmVol * volumePercent / 100.0).toInt().coerceIn(1, maxAlarmVol)
         runCatching {
             audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to adjust STREAM_ALARM volume", err)
         }
 
+        val alarmAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        // Request transient alarm audio focus so Android routes alarm audio reliably even while
+        // Telecom/VoIP holds ringtone audio focus
+        requestAlarmAudioFocus(alarmAttributes)
+
         // Start MediaPlayer on USAGE_ALARM
-        val player = createAlarmMediaPlayer(toneUri, softRampUp)
+        val player = createAlarmMediaPlayer(alarmAttributes, toneUri, softRampUp)
         if (player == null) {
             stopSirenAndFinish("Unable to initialize alarm audio player")
             return
@@ -181,8 +275,10 @@ class SirenForegroundService : Service() {
             startAlarmVibration()
         }
 
-        // Monitor audio mode to immediately halt siren if user answers a VoIP/cellular call
-        registerAudioModeWatchdog()
+        // Monitor audio mode to immediately halt siren if user answers a call
+        if (!isSelfTest) {
+            registerAudioModeWatchdog()
+        }
 
         // Hard failsafe timeout
         failsafeJob = serviceScope.launch {
@@ -211,13 +307,33 @@ class SirenForegroundService : Service() {
         }
     }
 
-    private fun createAlarmMediaPlayer(toneUriString: String?, softRampUp: Boolean): MediaPlayer? {
-        val alarmAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ALARM)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+    private fun requestAlarmAudioFocus(alarmAttributes: AudioAttributes) {
+        abandonAlarmAudioFocus()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(alarmAttributes)
+            .setAcceptsDelayedFocusGain(false)
             .build()
+        runCatching {
+            audioManager.requestAudioFocus(request)
+            audioFocusRequest = request
+        }
+    }
 
-        // Try user-selected custom URI first, then fall back cleanly to bundled emergency_siren.ogg
+    private fun abandonAlarmAudioFocus() {
+        audioFocusRequest?.let { req ->
+            runCatching { audioManager.abandonAudioFocusRequest(req) }
+        }
+        audioFocusRequest = null
+    }
+
+    private fun createAlarmMediaPlayer(
+        alarmAttributes: AudioAttributes,
+        toneUriString: String?,
+        softRampUp: Boolean,
+    ): MediaPlayer? {
+        val initialGain = if (softRampUp) 0.15f else 1.0f
+
+        // 1. User-selected custom URI
         if (!toneUriString.isNullOrBlank()) {
             val customPlayer = runCatching {
                 MediaPlayer().apply {
@@ -225,14 +341,16 @@ class SirenForegroundService : Service() {
                     setDataSource(this@SirenForegroundService, Uri.parse(toneUriString))
                     isLooping = true
                     prepare()
-                    val initialGain = if (softRampUp) 0.15f else 1.0f
                     setVolume(initialGain, initialGain)
                 }
+            }.onFailure { err ->
+                Log.w(TAG, "Custom tone failed, falling back to built-in siren", err)
             }.getOrNull()
             if (customPlayer != null) return customPlayer
         }
 
-        return runCatching {
+        // 2. Bundled res/raw/emergency_siren.ogg
+        val bundledPlayer = runCatching {
             val afd = resources.openRawResourceFd(R.raw.emergency_siren)
             MediaPlayer().apply {
                 setAudioAttributes(alarmAttributes)
@@ -240,7 +358,23 @@ class SirenForegroundService : Service() {
                 afd.close()
                 isLooping = true
                 prepare()
-                val initialGain = if (softRampUp) 0.15f else 1.0f
+                setVolume(initialGain, initialGain)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Bundled emergency_siren.ogg failed, falling back to system alarm", err)
+        }.getOrNull()
+        if (bundledPlayer != null) return bundledPlayer
+
+        // 3. System default Alarm tone fallback
+        val systemAlarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ?: return null
+        return runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(alarmAttributes)
+                setDataSource(this@SirenForegroundService, systemAlarmUri)
+                isLooping = true
+                prepare()
                 setVolume(initialGain, initialGain)
             }
         }.getOrNull()
@@ -286,15 +420,24 @@ class SirenForegroundService : Service() {
         runCatching { vibrator?.cancel() }
     }
 
-    private fun isAudioInCallMode(): Boolean {
-        val mode = audioManager.mode
-        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+    /**
+     * Stops immediately on MODE_IN_CALL (answered cellular call), OR on a fresh transition into
+     * MODE_IN_COMMUNICATION when the siren started in MODE_NORMAL / MODE_RINGTONE.
+     */
+    private fun shouldStopForAudioMode(mode: Int): Boolean {
+        if (mode == AudioManager.MODE_IN_CALL) return true
+        if (mode == AudioManager.MODE_IN_COMMUNICATION &&
+            initialAudioMode != AudioManager.MODE_IN_COMMUNICATION
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun registerAudioModeWatchdog() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val listener = AudioManager.OnModeChangedListener { mode ->
-                if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
+                if (shouldStopForAudioMode(mode)) {
                     stopSirenAndFinish("Call answered (AudioManager mode=$mode)")
                 }
             }
@@ -308,8 +451,9 @@ class SirenForegroundService : Service() {
         modePollJob = serviceScope.launch {
             while (isActive && isSirenPlaying) {
                 delay(350L)
-                if (isAudioInCallMode()) {
-                    stopSirenAndFinish("Call answered (audio mode entered active call)")
+                val mode = audioManager.mode
+                if (shouldStopForAudioMode(mode)) {
+                    stopSirenAndFinish("Call answered (audio mode transitioned to $mode)")
                     break
                 }
             }
@@ -348,6 +492,9 @@ class SirenForegroundService : Service() {
 
     private fun stopMediaAndJobsOnly() {
         isSirenPlaying = false
+        selfTestDelayJob?.cancel()
+        selfTestDelayJob = null
+        _selfTestCountdown.value = null
         failsafeJob?.cancel()
         failsafeJob = null
         rampJob?.cancel()
@@ -361,6 +508,7 @@ class SirenForegroundService : Service() {
             }
         }
         mediaPlayer = null
+        abandonAlarmAudioFocus()
         stopVibration()
     }
 
@@ -383,6 +531,30 @@ class SirenForegroundService : Service() {
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun buildArmedCountdownNotification(secondsRemaining: Int): Notification {
+        val cancelIntent = Intent(this, SirenForegroundService::class.java).apply {
+            action = ACTION_STOP_SIREN
+            putExtra(EXTRA_STOP_REASON, "Self-test cancelled from notification")
+        }
+        val cancelPi = PendingIntent.getService(
+            this,
+            104,
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_siren)
+            .setContentTitle("CallPierce Self-Test Armed (${secondsRemaining}s)")
+            .setContentText("Switch to Silent/DND & lock screen now — alarm will fire in ${secondsRemaining}s")
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setSilent(true)
+            .addAction(0, "CANCEL", cancelPi)
+            .build()
     }
 
     private fun buildSirenNotification(
@@ -443,10 +615,15 @@ class SirenForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "CallPierceSiren"
         const val CHANNEL_ID = "callpierce_emergency_siren"
         const val NOTIFICATION_ID = 91101
         private const val WAKE_LOCK_TAG = "CallPierce:SirenWakeLock"
 
+        private val _selfTestCountdown = MutableStateFlow<Int?>(null)
+        val selfTestCountdown: StateFlow<Int?> = _selfTestCountdown.asStateFlow()
+
+        const val ACTION_ARM_SELF_TEST = "io.github.haseebicious.callpierce.action.ARM_SELF_TEST"
         const val ACTION_START_SIREN = "io.github.haseebicious.callpierce.action.START_SIREN"
         const val ACTION_STOP_SIREN = "io.github.haseebicious.callpierce.action.STOP_SIREN"
         const val ACTION_SIREN_DISMISSED_BROADCAST =
@@ -460,6 +637,7 @@ class SirenForegroundService : Service() {
         const val EXTRA_SOFT_RAMP_UP = "extra_soft_ramp_up"
         const val EXTRA_VIBRATE = "extra_vibrate"
         const val EXTRA_FAILSAFE_SECONDS = "extra_failsafe_seconds"
+        const val EXTRA_SELF_TEST_DELAY_SECONDS = "extra_self_test_delay_seconds"
         const val EXTRA_IS_SELF_TEST = "extra_is_self_test"
         const val EXTRA_STOP_REASON = "extra_stop_reason"
 

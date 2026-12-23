@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
@@ -12,6 +13,7 @@ import io.github.haseebicious.callpierce.CallPierceApp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 class CallPierceNotificationListener : NotificationListenerService() {
 
@@ -26,6 +28,10 @@ class CallPierceNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        // Safety net: if notifications are arriving, the listener is definitely bound
+        if (!_isListenerConnected.value) {
+            _isListenerConnected.value = true
+        }
         if (sbn == null) return
         if (sbn.packageName == packageName) return
 
@@ -136,12 +142,39 @@ class CallPierceNotificationListener : NotificationListenerService() {
         private val _isListenerConnected = MutableStateFlow(false)
         val isListenerConnected: StateFlow<Boolean> = _isListenerConnected.asStateFlow()
 
-        fun requestRebindIfNeeded(context: Context) {
+        private val lastToggleMillis = AtomicLong(0L)
+
+        fun requestRebindIfNeeded(context: Context, forceComponentToggle: Boolean = false) {
             if (_isListenerConnected.value) return
-            runCatching {
-                requestRebind(
-                    ComponentName(context.applicationContext, CallPierceNotificationListener::class.java)
-                )
+            val component = ComponentName(
+                context.applicationContext,
+                CallPierceNotificationListener::class.java
+            )
+            // First try official API 24+ requestRebind()
+            runCatching { requestRebind(component) }
+
+            // On HyperOS/MIUI/ColorOS/Samsung, Android often ignores requestRebind() if the service
+            // was never bound yet. Toggling the component state forces NotificationManagerService to
+            // immediately re-evaluate and bind the listener (rate-limited to avoid loops).
+            val now = System.currentTimeMillis()
+            val last = lastToggleMillis.get()
+            if (forceComponentToggle || (now - last > 15_000L)) {
+                if (lastToggleMillis.compareAndSet(last, now)) {
+                    runCatching {
+                        val pm = context.applicationContext.packageManager
+                        pm.setComponentEnabledSetting(
+                            component,
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP,
+                        )
+                        pm.setComponentEnabledSetting(
+                            component,
+                            PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                            PackageManager.DONT_KILL_APP,
+                        )
+                        requestRebind(component)
+                    }
+                }
             }
         }
     }

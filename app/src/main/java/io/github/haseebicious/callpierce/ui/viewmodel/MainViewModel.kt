@@ -21,7 +21,7 @@ import io.github.haseebicious.callpierce.model.ScheduleConfig
 import io.github.haseebicious.callpierce.schedule.MorningUnmuteScheduler
 import io.github.haseebicious.callpierce.shizuku.ShizukuDndHelper
 import io.github.haseebicious.callpierce.shizuku.ShizukuStatus
-import kotlinx.coroutines.Job
+import io.github.haseebicious.callpierce.siren.SirenForegroundService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -64,13 +64,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _shizukuStatus = MutableStateFlow(ShizukuDndHelper.getStatus())
     val shizukuStatus: StateFlow<ShizukuStatus> = _shizukuStatus.asStateFlow()
 
-    private val _selfTestCountdown = MutableStateFlow<Int?>(null)
-    val selfTestCountdown: StateFlow<Int?> = _selfTestCountdown.asStateFlow()
+    val selfTestCountdown: StateFlow<Int?> = SirenForegroundService.selfTestCountdown
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
-
-    private var selfTestJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -84,6 +81,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _healthReport.value = SystemHealthChecker.evaluate(app)
         _shizukuStatus.value = ShizukuDndHelper.getStatus()
         app.telephonyMonitor.registerIfPermitted()
+    }
+
+    fun forceRebindNotificationListener() {
+        CallPierceNotificationListener.requestRebindIfNeeded(app, forceComponentToggle = true)
+        viewModelScope.launch {
+            delay(1200L)
+            refreshSystemState()
+        }
+        postBanner("Requested Notification Listener rebind")
     }
 
     fun clearStatusBanner() {
@@ -101,19 +107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startDelayedSelfTest() {
-        if (selfTestJob?.isActive == true) {
-            selfTestJob?.cancel()
-            _selfTestCountdown.value = null
-            return
-        }
-        selfTestJob = viewModelScope.launch {
-            for (sec in 5 downTo 1) {
-                _selfTestCountdown.value = sec
-                delay(1000L)
-            }
-            _selfTestCountdown.value = null
-            coordinator.triggerSelfTestSiren()
-        }
+        coordinator.armOrCancelDelayedSelfTest(delaySeconds = 5)
     }
 
     fun stopActiveSiren() {

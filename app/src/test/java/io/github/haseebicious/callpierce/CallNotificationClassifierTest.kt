@@ -140,6 +140,18 @@ class CallNotificationClassifierTest {
             CallClassification.INCOMING_RINGING,
             CallNotificationClassifier.classify(dialerIncoming, false, true).classification
         )
+
+        val dialerCallStyleWithoutCategory = miuiNonCall.copy(
+            category = null,
+            template = "android.app.Notification\$CallStyle",
+            callType = CallNotificationSnapshot.CALL_TYPE_INCOMING,
+            title = "Mom",
+            text = "Incoming call",
+        )
+        assertEquals(
+            CallClassification.INCOMING_RINGING,
+            CallNotificationClassifier.classify(dialerCallStyleWithoutCategory, false, true).classification
+        )
     }
 
     @Test
