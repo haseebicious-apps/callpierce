@@ -13,6 +13,7 @@
     <!-- Core Break-Glass Siren Foreground Service & Alert Permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -99,17 +100,28 @@
             android:name=".detection.CallPierceNotificationListener"
             android:exported="true"
             android:label="@string/notification_listener_label"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:stopWithTask="false">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
 
-        <!-- Break-Glass Alarm-Stream Siren Foreground Service -->
+        <!-- Persistent Armed Monitor & Break-Glass Alarm-Stream Siren Foreground Service -->
         <service
             android:name=".siren.SirenForegroundService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
+            android:foregroundServiceType="specialUse|mediaPlayback"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Monitors incoming emergency calls from allowlisted family contacts to sound an alarm-stream break-glass siren through Silent Mode and Do Not Disturb" />
+        </service>
+
+        <!-- Automatic Monitor Resurrection if OEM kills task on swipe from Recents -->
+        <receiver
+            android:name=".siren.MonitorRestartReceiver"
+            android:exported="false" />
 
         <!-- Optional Cellular Call Receiver -->
         <receiver

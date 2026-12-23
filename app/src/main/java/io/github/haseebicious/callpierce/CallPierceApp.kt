@@ -33,6 +33,7 @@ class CallPierceApp : Application() {
         coordinator = EmergencyCallCoordinator(this, repository)
         telephonyMonitor = TelephonyCallMonitor(this, coordinator)
 
+        SirenForegroundService.ensureMonitorChannel(this)
         SirenForegroundService.ensureSirenChannel(this)
 
         // Crash-safe alarm volume restoration if previous process died mid-siren
@@ -44,8 +45,13 @@ class CallPierceApp : Application() {
         // Register optional API 31+ TelephonyCallback if permission is already granted
         telephonyMonitor.registerIfPermitted()
 
-        // Ensure scheduled morning un-mute alarm stays synced if user opted in
+        // Ensure persistent Armed Monitor guard & optional morning schedule stay synced
         appScope.launch {
+            val settings = repository.getSettings()
+            if (settings.masterEnabled) {
+                val count = repository.getContacts().count { it.enabled }
+                SirenForegroundService.startMonitor(this@CallPierceApp, count)
+            }
             val schedule = repository.getSchedule()
             if (schedule.enabled) {
                 MorningUnmuteScheduler.syncSchedule(this@CallPierceApp, schedule)

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.media.AudioManager
 import io.github.haseebicious.callpierce.CallPierceApp
 import io.github.haseebicious.callpierce.data.VolumeRestoreStore
+import io.github.haseebicious.callpierce.detection.CallPierceNotificationListener
+import io.github.haseebicious.callpierce.siren.SirenForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -26,6 +28,12 @@ class BootAndTimeReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.Default).launch {
             try {
+                val settings = app.repository.getSettings()
+                if (settings.masterEnabled) {
+                    val count = app.repository.getContacts().count { it.enabled }
+                    SirenForegroundService.startMonitor(context, count)
+                    CallPierceNotificationListener.requestRebindIfNeeded(context)
+                }
                 val schedule = app.repository.getSchedule()
                 if (schedule.enabled) {
                     MorningUnmuteScheduler.syncSchedule(context, schedule)

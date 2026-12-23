@@ -75,12 +75,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshSystemState()
             }
         }
+        viewModelScope.launch {
+            SirenForegroundService.isMonitorRunning.collect {
+                _healthReport.value = SystemHealthChecker.evaluate(app)
+            }
+        }
     }
 
     fun refreshSystemState() {
+        coordinator.syncMonitorService()
         _healthReport.value = SystemHealthChecker.evaluate(app)
         _shizukuStatus.value = ShizukuDndHelper.getStatus()
         app.telephonyMonitor.registerIfPermitted()
+    }
+
+    fun startBackgroundGuard() {
+        coordinator.syncMonitorService()
+        viewModelScope.launch {
+            delay(400L)
+            _healthReport.value = SystemHealthChecker.evaluate(app)
+        }
     }
 
     fun forceRebindNotificationListener() {
@@ -103,6 +117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMasterEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(masterEnabled = enabled) }
+            coordinator.syncMonitorService()
         }
     }
 

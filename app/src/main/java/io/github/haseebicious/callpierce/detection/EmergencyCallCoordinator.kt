@@ -75,10 +75,33 @@ class EmergencyCallCoordinator(
     init {
         // Keep hot in-memory copies so incoming calls match in <1ms without disk latency
         scope.launch {
-            repository.contactsFlow.collect { cachedContacts.set(it) }
+            repository.contactsFlow.collect { list ->
+                cachedContacts.set(list)
+                val settings = cachedSettings.get()
+                if (settings?.masterEnabled == true && SirenForegroundService.isMonitorRunning.value) {
+                    SirenForegroundService.startMonitor(context, list.count { it.enabled })
+                }
+            }
         }
         scope.launch {
-            repository.settingsFlow.collect { cachedSettings.set(it) }
+            repository.settingsFlow.collect { settings ->
+                cachedSettings.set(settings)
+                if (!settings.masterEnabled) {
+                    SirenForegroundService.stopMonitor(context)
+                }
+            }
+        }
+    }
+
+    fun syncMonitorService() {
+        scope.launch {
+            val settings = getSettingsFast()
+            if (settings.masterEnabled) {
+                val enabledCount = getContactsFast().count { it.enabled }
+                SirenForegroundService.startMonitor(context, enabledCount)
+            } else {
+                SirenForegroundService.stopMonitor(context)
+            }
         }
     }
 
@@ -423,6 +446,21 @@ class EmergencyCallCoordinator(
             failsafeSeconds = failsafeSeconds,
             isSelfTest = isSelfTest,
         )
+        // Fast path: invoke directly on the already-running Armed Monitor Foreground Service
+        // (0ms latency, 100% immune to Android 12–17 background FGS start restrictions).
+        val triggeredDirectly = SirenForegroundService.triggerSirenOnRunningService(
+            callKey = callKey,
+            callerLabel = callerLabel,
+            sourceLabel = sourceLabel,
+            volumePercent = volumePercent,
+            toneUri = toneUri,
+            softRampUp = softRampUp,
+            vibrate = vibrate,
+            failsafeSeconds = failsafeSeconds,
+            isSelfTest = isSelfTest,
+        )
+        if (triggeredDirectly) return
+
         val intent = Intent(context, SirenForegroundService::class.java).apply {
             action = SirenForegroundService.ACTION_START_SIREN
             putExtra(SirenForegroundService.EXTRA_CALL_KEY, callKey)
@@ -519,7 +557,7 @@ class EmergencyCallCoordinator(
             .setContentIntent(alertPi)
             .setFullScreenIntent(alertPi, true)
             .build()
-        runCatching { nm.notify(SirenForegroundService.NOTIFICATION_ID, notif) }
+        runCatching { nm.notify(SirenForegroundService.SIREN_NOTIFICATION_ID, notif) }
 
         fallbackTimeoutJob = scope.launch {
             delay(failsafeSeconds * 1000L)
@@ -579,18 +617,21 @@ class EmergencyCallCoordinator(
         if (hadFallback) {
             VolumeRestoreStore(context).restoreAlarmVolumeIfPending(am)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            runCatching { nm.cancel(SirenForegroundService.NOTIFICATION_ID) }
+            runCatching { nm.cancel(SirenForegroundService.SIREN_NOTIFICATION_ID) }
         }
     }
 
     private fun stopSirenInternal(reason: String) {
         stopFallbackPlayback()
         _activeSiren.value = null
-        val intent = Intent(context, SirenForegroundService::class.java).apply {
-            action = SirenForegroundService.ACTION_STOP_SIREN
-            putExtra(SirenForegroundService.EXTRA_STOP_REASON, reason)
+        val stoppedDirectly = SirenForegroundService.stopSirenOnRunningService(reason)
+        if (!stoppedDirectly) {
+            val intent = Intent(context, SirenForegroundService::class.java).apply {
+                action = SirenForegroundService.ACTION_STOP_SIREN
+                putExtra(SirenForegroundService.EXTRA_STOP_REASON, reason)
+            }
+            runCatching { context.startService(intent) }
         }
-        runCatching { context.startService(intent) }
         scope.launch {
             repository.appendAuditEvent(
                 type = AuditEventType.SIREN_STOPPED,

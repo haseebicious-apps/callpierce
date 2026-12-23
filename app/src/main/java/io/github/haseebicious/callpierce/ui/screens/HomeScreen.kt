@@ -291,6 +291,19 @@ fun HomeScreen(
                 item = item,
                 onAction = {
                     when (item.id) {
+                        "background_guard" -> {
+                            if (item.actionLabel == "Start Guard") {
+                                viewModel.startBackgroundGuard()
+                            } else {
+                                runCatching {
+                                    context.startActivity(SystemHealthChecker.monitorChannelSettingsIntent(context))
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(SystemHealthChecker.appDetailsSettingsIntent(context))
+                                    }
+                                }
+                            }
+                        }
                         "notification_access" -> {
                             if (item.actionLabel == "Force Rebind") {
                                 viewModel.forceRebindNotificationListener()
@@ -378,14 +391,30 @@ fun HomeScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(10.dp))
-                        OutlinedButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(SystemHealthChecker.appDetailsSettingsIntent(context))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val launched = SystemHealthChecker.oemAutostartIntents().any { intent ->
+                                        runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                                    }
+                                    if (!launched) {
+                                        runCatching {
+                                            context.startActivity(SystemHealthChecker.appDetailsSettingsIntent(context))
+                                        }
+                                    }
                                 }
+                            ) {
+                                Text("Open Autostart")
                             }
-                        ) {
-                            Text("Open CallPierce App Info")
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(SystemHealthChecker.appDetailsSettingsIntent(context))
+                                    }
+                                }
+                            ) {
+                                Text("App Info")
+                            }
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package io.github.haseebicious.callpierce.siren
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,15 +18,19 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.github.haseebicious.callpierce.CallPierceApp
+import io.github.haseebicious.callpierce.MainActivity
 import io.github.haseebicious.callpierce.R
 import io.github.haseebicious.callpierce.data.VolumeRestoreStore
+import io.github.haseebicious.callpierce.detection.CallPierceNotificationListener
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,11 +45,16 @@ import kotlinx.coroutines.launch
 import kotlin.math.ceil
 
 /**
- * Break-Glass Alarm-Stream Siren Foreground Service.
+ * Unified 24/7 Armed Monitor + Break-Glass Alarm-Stream Siren Foreground Service.
  *
- * Uses [AudioAttributes.USAGE_ALARM] / [AudioManager.STREAM_ALARM] with transient alarm audio focus
- * so incoming allowlisted calls ring audibly through Silent Mode, Vibrate Mode, and standard Do Not
- * Disturb without needing root, Shizuku, or `setInterruptionFilter`.
+ * 1. When CallPierce protection is enabled, runs as a quiet `START_STICKY` foreground guard
+ *    (`stopWithTask="false"`, `IMPORTANCE_MIN` silent notification) so swiping CallPierce out
+ *    of Recents does NOT kill call detection or trigger Android 12–17 background FGS blocks.
+ * 2. When an allowlisted emergency call arrives, fires [AudioAttributes.USAGE_ALARM] audio,
+ *    vibration, WakeLock, and the high-priority `STOP SIREN` lock-screen alert directly inside
+ *    this already-running foreground service — zero background-FGS start failure.
+ * 3. When the siren stops, cleanly restores `STREAM_ALARM` volume and returns to quiet Armed
+ *    Monitor mode rather than terminating protection.
  */
 class SirenForegroundService : Service() {
 
@@ -62,21 +72,53 @@ class SirenForegroundService : Service() {
     private var modePollJob: Job? = null
     private var selfTestDelayJob: Job? = null
     private var modeChangedListener: Any? = null
+
     private var isSirenPlaying = false
     private var initialAudioMode: Int = AudioManager.MODE_NORMAL
+    private var keepMonitoringWhenIdle = true
+    private var monitoredContactCount = 0
 
     override fun onCreate() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         volumeRestoreStore = VolumeRestoreStore(applicationContext)
+        ensureMonitorChannel(this)
         ensureSirenChannel(this)
+        activeInstance = this
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // Null intent => Android restarted this START_STICKY service after low-memory / OEM kill
+        if (intent == null) {
+            keepMonitoringWhenIdle = true
+            enterMonitorForeground()
+            refreshContactCountAndNotification()
+            CallPierceNotificationListener.requestRebindIfNeeded(applicationContext)
+            return START_STICKY
+        }
+
+        when (intent.action) {
+            ACTION_START_MONITOR -> {
+                keepMonitoringWhenIdle = true
+                if (intent.hasExtra(EXTRA_CONTACT_COUNT)) {
+                    monitoredContactCount = intent.getIntExtra(EXTRA_CONTACT_COUNT, monitoredContactCount)
+                }
+                enterMonitorForeground()
+                if (!intent.hasExtra(EXTRA_CONTACT_COUNT)) {
+                    refreshContactCountAndNotification()
+                }
+                return START_STICKY
+            }
+
+            ACTION_STOP_MONITOR -> {
+                keepMonitoringWhenIdle = false
+                stopSirenAndMaybeShutdown("Protection paused by user")
+                return START_NOT_STICKY
+            }
+
             ACTION_ARM_SELF_TEST -> {
                 val callKey = intent.getStringExtra(EXTRA_CALL_KEY).orEmpty()
                 val callerLabel = intent.getStringExtra(EXTRA_CALLER_LABEL) ?: "Self-Test Emergency Alert"
@@ -99,6 +141,7 @@ class SirenForegroundService : Service() {
                     failsafeSeconds = failsafeSeconds,
                     delaySeconds = delaySeconds,
                 )
+                return START_STICKY
             }
 
             ACTION_START_SIREN -> {
@@ -112,7 +155,7 @@ class SirenForegroundService : Service() {
                 val failsafeSeconds = intent.getIntExtra(EXTRA_FAILSAFE_SECONDS, 45).coerceIn(10, 180)
                 val isSelfTest = intent.getBooleanExtra(EXTRA_IS_SELF_TEST, false)
 
-                startSiren(
+                startSirenInternal(
                     callKey = callKey,
                     callerLabel = callerLabel,
                     sourceLabel = sourceLabel,
@@ -123,18 +166,78 @@ class SirenForegroundService : Service() {
                     failsafeSeconds = failsafeSeconds,
                     isSelfTest = isSelfTest,
                 )
+                return START_STICKY
             }
 
             ACTION_STOP_SIREN -> {
                 val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "Stopped by user"
-                stopSirenAndFinish(reason)
+                stopSirenAndMaybeShutdown(reason)
+                return if (keepMonitoringWhenIdle) START_STICKY else START_NOT_STICKY
             }
 
             else -> {
-                stopSirenAndFinish("Service invoked with unknown action")
+                enterMonitorForeground()
+                return START_STICKY
             }
         }
-        return START_NOT_STICKY
+    }
+
+    /**
+     * Called right before Android / OEM removes the app's task when the user swipes CallPierce up
+     * in Recents. Schedules an immediate resurrection alarm AND requests NotificationListener rebind
+     * so protection never drops even on aggressive OEM ROMs (HyperOS/MIUI/ColorOS/OneUI).
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!keepMonitoringWhenIdle) return
+
+        CallPierceNotificationListener.requestRebindIfNeeded(applicationContext)
+        scheduleMonitorResurrection(applicationContext, delayMs = 1200L)
+    }
+
+    private fun refreshContactCountAndNotification() {
+        val app = applicationContext as? CallPierceApp ?: return
+        serviceScope.launch(Dispatchers.Default) {
+            val settings = app.repository.getSettings()
+            keepMonitoringWhenIdle = settings.masterEnabled
+            if (!settings.masterEnabled) {
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    if (!isSirenPlaying) {
+                        shutdownServiceCompletely()
+                    }
+                }
+                return@launch
+            }
+            val count = app.repository.getContacts().count { it.enabled }
+            monitoredContactCount = count
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                notificationManager.notify(MONITOR_NOTIFICATION_ID, buildMonitorNotification(count))
+            }
+        }
+    }
+
+    private fun enterMonitorForeground() {
+        val monitorNotif = buildMonitorNotification(monitoredContactCount)
+        startForegroundMonitorCompat(monitorNotif)
+        _isMonitorRunning.value = true
+    }
+
+    private fun startForegroundMonitorCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                MONITOR_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                MONITOR_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(MONITOR_NOTIFICATION_ID, notification)
+        }
     }
 
     private fun armDelayedSelfTest(
@@ -149,15 +252,15 @@ class SirenForegroundService : Service() {
         delaySeconds: Int,
     ) {
         stopMediaAndJobsOnly()
+        enterMonitorForeground()
         acquireWakeLock(timeoutMs = (delaySeconds + failsafeSeconds + 10) * 1000L)
 
-        val armedNotification = buildArmedCountdownNotification(delaySeconds)
-        startForegroundCompat(armedNotification)
+        notificationManager.notify(SIREN_NOTIFICATION_ID, buildArmedCountdownNotification(delaySeconds))
 
         selfTestDelayJob = serviceScope.launch {
             for (sec in delaySeconds downTo 1) {
                 _selfTestCountdown.value = sec
-                notificationManager.notify(NOTIFICATION_ID, buildArmedCountdownNotification(sec))
+                notificationManager.notify(SIREN_NOTIFICATION_ID, buildArmedCountdownNotification(sec))
                 delay(1000L)
             }
             _selfTestCountdown.value = null
@@ -165,7 +268,7 @@ class SirenForegroundService : Service() {
                 callKey = callKey,
                 failsafeSeconds = failsafeSeconds,
             )
-            startSiren(
+            startSirenInternal(
                 callKey = callKey,
                 callerLabel = callerLabel,
                 sourceLabel = sourceLabel,
@@ -179,19 +282,39 @@ class SirenForegroundService : Service() {
         }
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+    internal fun startSirenFromLiveProcess(
+        callKey: String,
+        callerLabel: String,
+        sourceLabel: String,
+        volumePercent: Int,
+        toneUri: String?,
+        softRampUp: Boolean,
+        vibrate: Boolean,
+        failsafeSeconds: Int,
+        isSelfTest: Boolean,
+    ) {
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            startSirenInternal(
+                callKey = callKey,
+                callerLabel = callerLabel,
+                sourceLabel = sourceLabel,
+                volumePercent = volumePercent,
+                toneUri = toneUri,
+                softRampUp = softRampUp,
+                vibrate = vibrate,
+                failsafeSeconds = failsafeSeconds,
+                isSelfTest = isSelfTest,
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun startSiren(
+    internal fun stopSirenFromLiveProcess(reason: String) {
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            stopSirenAndMaybeShutdown(reason)
+        }
+    }
+
+    private fun startSirenInternal(
         callKey: String,
         callerLabel: String,
         sourceLabel: String,
@@ -205,25 +328,28 @@ class SirenForegroundService : Service() {
         // Stop any existing playback cleanly without losing pending original volume
         stopMediaAndJobsOnly()
 
-        val notification = buildSirenNotification(
+        // Ensure foreground monitor notification is active so OS never kills/blocks us
+        enterMonitorForeground()
+
+        initialAudioMode = audioManager.mode
+
+        // Only abort immediately if a cellular call is ALREADY answered (MODE_IN_CALL).
+        // Do NOT abort on MODE_IN_COMMUNICATION at startup because VoIP apps (WhatsApp, Google Meet)
+        // and Bluetooth headsets frequently pre-warm MODE_IN_COMMUNICATION while the call is still ringing.
+        if (!isSelfTest && initialAudioMode == AudioManager.MODE_IN_CALL) {
+            stopSirenAndMaybeShutdown("Cellular call already answered (MODE_IN_CALL)")
+            return
+        }
+
+        // Post high-priority STOP SIREN notification (with fullScreenIntent over lock screen)
+        val sirenNotification = buildSirenNotification(
             callKey = callKey,
             callerLabel = callerLabel,
             sourceLabel = sourceLabel,
             failsafeSeconds = failsafeSeconds,
             isSelfTest = isSelfTest,
         )
-        // Always enter foreground immediately so Android never throws RemoteServiceException
-        startForegroundCompat(notification)
-
-        initialAudioMode = audioManager.mode
-
-        // Only abort immediately if a cellular call is ALREADY answered (MODE_IN_CALL).
-        // Do NOT abort on MODE_IN_COMMUNICATION at startup because VoIP apps (WhatsApp, Google Meet)
-        // and Bluetooth headsets frequently pre-warm MODE_IN_COMMUNICATION while the call is still ringing!
-        if (!isSelfTest && initialAudioMode == AudioManager.MODE_IN_CALL) {
-            stopSirenAndFinish("Cellular call already answered (MODE_IN_CALL)")
-            return
-        }
+        notificationManager.notify(SIREN_NOTIFICATION_ID, sirenNotification)
 
         // Bounded partial wake lock so playback never stutters with screen locked
         acquireWakeLock(timeoutMs = (failsafeSeconds + 5) * 1000L)
@@ -252,7 +378,7 @@ class SirenForegroundService : Service() {
         // Start MediaPlayer on USAGE_ALARM
         val player = createAlarmMediaPlayer(alarmAttributes, toneUri, softRampUp)
         if (player == null) {
-            stopSirenAndFinish("Unable to initialize alarm audio player")
+            stopSirenAndMaybeShutdown("Unable to initialize alarm audio player")
             return
         }
         mediaPlayer = player
@@ -283,7 +409,7 @@ class SirenForegroundService : Service() {
         // Hard failsafe timeout
         failsafeJob = serviceScope.launch {
             delay(failsafeSeconds * 1000L)
-            stopSirenAndFinish("Hard failsafe timeout (${failsafeSeconds}s) reached")
+            stopSirenAndMaybeShutdown("Hard failsafe timeout (${failsafeSeconds}s) reached")
         }
 
         // Launch full-screen alert overlay directly as well if full-screen intent is permitted
@@ -333,7 +459,6 @@ class SirenForegroundService : Service() {
     ): MediaPlayer? {
         val initialGain = if (softRampUp) 0.15f else 1.0f
 
-        // 1. User-selected custom URI
         if (!toneUriString.isNullOrBlank()) {
             val customPlayer = runCatching {
                 MediaPlayer().apply {
@@ -349,7 +474,6 @@ class SirenForegroundService : Service() {
             if (customPlayer != null) return customPlayer
         }
 
-        // 2. Bundled res/raw/emergency_siren.ogg
         val bundledPlayer = runCatching {
             val afd = resources.openRawResourceFd(R.raw.emergency_siren)
             MediaPlayer().apply {
@@ -365,7 +489,6 @@ class SirenForegroundService : Service() {
         }.getOrNull()
         if (bundledPlayer != null) return bundledPlayer
 
-        // 3. System default Alarm tone fallback
         val systemAlarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
             ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             ?: return null
@@ -420,10 +543,6 @@ class SirenForegroundService : Service() {
         runCatching { vibrator?.cancel() }
     }
 
-    /**
-     * Stops immediately on MODE_IN_CALL (answered cellular call), OR on a fresh transition into
-     * MODE_IN_COMMUNICATION when the siren started in MODE_NORMAL / MODE_RINGTONE.
-     */
     private fun shouldStopForAudioMode(mode: Int): Boolean {
         if (mode == AudioManager.MODE_IN_CALL) return true
         if (mode == AudioManager.MODE_IN_COMMUNICATION &&
@@ -438,7 +557,7 @@ class SirenForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val listener = AudioManager.OnModeChangedListener { mode ->
                 if (shouldStopForAudioMode(mode)) {
-                    stopSirenAndFinish("Call answered (AudioManager mode=$mode)")
+                    stopSirenAndMaybeShutdown("Call answered (AudioManager mode=$mode)")
                 }
             }
             runCatching {
@@ -447,13 +566,12 @@ class SirenForegroundService : Service() {
             }
         }
 
-        // Cross-version polling safety net (covers API 26-30 and OEM audio mode quirks)
         modePollJob = serviceScope.launch {
             while (isActive && isSirenPlaying) {
                 delay(350L)
                 val mode = audioManager.mode
                 if (shouldStopForAudioMode(mode)) {
-                    stopSirenAndFinish("Call answered (audio mode transitioned to $mode)")
+                    stopSirenAndMaybeShutdown("Call answered (audio mode transitioned to $mode)")
                     break
                 }
             }
@@ -512,25 +630,72 @@ class SirenForegroundService : Service() {
         stopVibration()
     }
 
-    private fun stopSirenAndFinish(reason: String) {
+    private fun stopSirenAndMaybeShutdown(reason: String) {
         stopMediaAndJobsOnly()
         volumeRestoreStore.restoreAlarmVolumeIfPending(audioManager)
         releaseWakeLock()
 
-        // Notify dismiss overlay activity to close if visible
+        notificationManager.cancel(SIREN_NOTIFICATION_ID)
         sendBroadcast(Intent(ACTION_SIREN_DISMISSED_BROADCAST).setPackage(packageName))
         (applicationContext as? CallPierceApp)?.coordinator?.markSirenStoppedFromService(reason)
 
+        if (keepMonitoringWhenIdle) {
+            // Stay alive in quiet Armed Monitor mode so future calls work reliably after swiping from Recents
+            enterMonitorForeground()
+        } else {
+            shutdownServiceCompletely()
+        }
+    }
+
+    private fun shutdownServiceCompletely() {
+        _isMonitorRunning.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        _isMonitorRunning.value = false
         stopMediaAndJobsOnly()
         volumeRestoreStore.restoreAlarmVolumeIfPending(audioManager)
         releaseWakeLock()
+        notificationManager.cancel(SIREN_NOTIFICATION_ID)
         serviceScope.cancel()
+        if (keepMonitoringWhenIdle) {
+            scheduleMonitorResurrection(applicationContext, delayMs = 1500L)
+        }
         super.onDestroy()
+    }
+
+    private fun buildMonitorNotification(contactCount: Int): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openAppPi = PendingIntent.getActivity(
+            this,
+            100,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val subtitle = if (contactCount == 1) {
+            "Monitoring 1 emergency contact • Survives Recents swipe"
+        } else {
+            "Monitoring $contactCount emergency contacts • Survives Recents swipe"
+        }
+        return NotificationCompat.Builder(this, MONITOR_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_siren)
+            .setContentTitle("CallPierce Armed")
+            .setContentText(subtitle)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setContentIntent(openAppPi)
+            .build()
     }
 
     private fun buildArmedCountdownNotification(secondsRemaining: Int): Notification {
@@ -598,7 +763,7 @@ class SirenForegroundService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setSilent(true) // MediaPlayer handles USAGE_ALARM audio directly
+            .setSilent(true)
             .setContentIntent(fullScreenPendingIntent)
             .addAction(0, "STOP SIREN", stopPendingIntent)
 
@@ -616,13 +781,24 @@ class SirenForegroundService : Service() {
 
     companion object {
         private const val TAG = "CallPierceSiren"
+        const val MONITOR_CHANNEL_ID = "callpierce_monitor_guard"
         const val CHANNEL_ID = "callpierce_emergency_siren"
-        const val NOTIFICATION_ID = 91101
+        const val MONITOR_NOTIFICATION_ID = 91100
+        const val SIREN_NOTIFICATION_ID = 91101
         private const val WAKE_LOCK_TAG = "CallPierce:SirenWakeLock"
+        private const val RESTART_ALARM_REQUEST_CODE = 91199
+
+        @Volatile
+        private var activeInstance: SirenForegroundService? = null
+
+        private val _isMonitorRunning = MutableStateFlow(false)
+        val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()
 
         private val _selfTestCountdown = MutableStateFlow<Int?>(null)
         val selfTestCountdown: StateFlow<Int?> = _selfTestCountdown.asStateFlow()
 
+        const val ACTION_START_MONITOR = "io.github.haseebicious.callpierce.action.START_MONITOR"
+        const val ACTION_STOP_MONITOR = "io.github.haseebicious.callpierce.action.STOP_MONITOR"
         const val ACTION_ARM_SELF_TEST = "io.github.haseebicious.callpierce.action.ARM_SELF_TEST"
         const val ACTION_START_SIREN = "io.github.haseebicious.callpierce.action.START_SIREN"
         const val ACTION_STOP_SIREN = "io.github.haseebicious.callpierce.action.STOP_SIREN"
@@ -640,11 +816,100 @@ class SirenForegroundService : Service() {
         const val EXTRA_SELF_TEST_DELAY_SECONDS = "extra_self_test_delay_seconds"
         const val EXTRA_IS_SELF_TEST = "extra_is_self_test"
         const val EXTRA_STOP_REASON = "extra_stop_reason"
+        const val EXTRA_CONTACT_COUNT = "extra_contact_count"
+
+        fun triggerSirenOnRunningService(
+            callKey: String,
+            callerLabel: String,
+            sourceLabel: String,
+            volumePercent: Int,
+            toneUri: String?,
+            softRampUp: Boolean,
+            vibrate: Boolean,
+            failsafeSeconds: Int,
+            isSelfTest: Boolean,
+        ): Boolean {
+            val instance = activeInstance ?: return false
+            instance.startSirenFromLiveProcess(
+                callKey = callKey,
+                callerLabel = callerLabel,
+                sourceLabel = sourceLabel,
+                volumePercent = volumePercent,
+                toneUri = toneUri,
+                softRampUp = softRampUp,
+                vibrate = vibrate,
+                failsafeSeconds = failsafeSeconds,
+                isSelfTest = isSelfTest,
+            )
+            return true
+        }
+
+        fun stopSirenOnRunningService(reason: String): Boolean {
+            val instance = activeInstance ?: return false
+            instance.stopSirenFromLiveProcess(reason)
+            return true
+        }
+
+        fun startMonitor(context: Context, contactCount: Int? = null): Boolean {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, SirenForegroundService::class.java).apply {
+                action = ACTION_START_MONITOR
+                if (contactCount != null) putExtra(EXTRA_CONTACT_COUNT, contactCount)
+            }
+            return runCatching {
+                ContextCompat.startForegroundService(appCtx, intent)
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to start Armed Monitor FGS from background", err)
+            }.getOrDefault(false)
+        }
+
+        fun stopMonitor(context: Context) {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, SirenForegroundService::class.java).apply {
+                action = ACTION_STOP_MONITOR
+            }
+            runCatching { appCtx.startService(intent) }
+        }
+
+        fun scheduleMonitorResurrection(context: Context, delayMs: Long = 1200L) {
+            val appCtx = context.applicationContext
+            val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val restartIntent = Intent(appCtx, MonitorRestartReceiver::class.java).apply {
+                action = MonitorRestartReceiver.ACTION_RESTART_MONITOR
+            }
+            val pi = PendingIntent.getBroadcast(
+                appCtx,
+                RESTART_ALARM_REQUEST_CODE,
+                restartIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            runCatching {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        }
+
+        fun ensureMonitorChannel(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(MONITOR_CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                MONITOR_CHANNEL_ID,
+                "Background Protection Guard",
+                NotificationManager.IMPORTANCE_MIN,
+            ).apply {
+                description = "Quiet low-priority status keeping CallPierce active even after swiping the app out of Recents."
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+            }
+            nm.createNotificationChannel(channel)
+        }
 
         fun ensureSirenChannel(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val existing = nm.getNotificationChannel(CHANNEL_ID)
-            if (existing != null) return
+            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Emergency Break-Glass Siren",

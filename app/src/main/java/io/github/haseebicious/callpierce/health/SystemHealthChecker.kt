@@ -80,10 +80,31 @@ object SystemHealthChecker {
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
 
     fun evaluate(context: Context): SystemHealthReport {
+        SirenForegroundService.ensureMonitorChannel(context)
         SirenForegroundService.ensureSirenChannel(context)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val items = mutableListOf<HealthCheckItem>()
+
+        // 0. 24/7 Background Protection Guard (survives swiping CallPierce out of Recents)
+        val monitorRunning = SirenForegroundService.isMonitorRunning.value
+        items += if (monitorRunning) {
+            HealthCheckItem(
+                id = "background_guard",
+                title = "24/7 Background Guard Active",
+                subtitle = "Running as a quiet sticky foreground guard so emergency calls still ring even after swiping CallPierce from Recents.",
+                severity = CheckSeverity.OK,
+                actionLabel = "Notification Style",
+            )
+        } else {
+            HealthCheckItem(
+                id = "background_guard",
+                title = "24/7 Background Guard Stopped",
+                subtitle = "Start the quiet background guard so CallPierce stays alive even if you swipe it out of Recents.",
+                severity = CheckSeverity.WARNING,
+                actionLabel = "Start Guard",
+            )
+        }
 
         // 1. Notification Access
         val listenerEnabled = isNotificationListenerEnabled(context)
@@ -334,4 +355,32 @@ object SystemHealthChecker {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+
+    fun monitorChannelSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, SirenForegroundService.MONITOR_CHANNEL_ID)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+    fun oemAutostartIntents(): List<Intent> = listOf(
+        Intent().setComponent(
+            ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity"
+            )
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        Intent().setComponent(
+            ComponentName(
+                "com.coloros.safecenter",
+                "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+            )
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        Intent().setComponent(
+            ComponentName(
+                "com.oplus.battery",
+                "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"
+            )
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    )
 }

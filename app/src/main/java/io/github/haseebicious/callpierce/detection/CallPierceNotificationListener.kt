@@ -20,11 +20,13 @@ class CallPierceNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         _isListenerConnected.value = true
+        (applicationContext as? CallPierceApp)?.coordinator?.syncMonitorService()
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         _isListenerConnected.value = false
+        (applicationContext as? CallPierceApp)?.coordinator?.syncMonitorService()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
